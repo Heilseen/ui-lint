@@ -8,6 +8,13 @@ const OVERLAP_MIN_AREA: f64 = 4.0;
 const TRUNCATION_TOLERANCE: f64 = 1.0;
 const TOUCH_MAX_VW: f64 = 480.0;
 const TOUCH_MIN: f64 = 44.0;
+/// Edges within this distance count as aligned.
+const ALIGNED: f64 = 1.0;
+/// Top offsets in this range look like an accidental drift.
+const DRIFT_MIN: f64 = 2.0;
+const DRIFT_MAX: f64 = 6.0;
+/// Max relative difference between rendered and natural image aspect ratio.
+const DISTORTION_MAX: f64 = 0.15;
 
 pub fn evaluate(snap: &Snapshot, viewport: &str) -> Vec<Issue> {
     let mut out = Vec::new();
@@ -26,6 +33,8 @@ pub fn evaluate(snap: &Snapshot, viewport: &str) -> Vec<Issue> {
         text_truncation,
         touch_target_small,
         low_contrast,
+        alignment_drift,
+        image_distortion,
     ] {
         for (rule, severity, i, detail) in f(snap) {
             push(rule, severity, snap.els[i].sel.as_str(), detail);
@@ -355,6 +364,136 @@ fn low_contrast(snap: &Snapshot) -> Vec<Finding> {
     out
 }
 
+// ---------------------------------------------------------- alignment-drift
+
+/// Containers that lay their children out side by side in rows.
+/// Baseline alignment is skipped: tops legitimately differ there and the
+/// snapshot has no baselines to check against.
+fn is_row_container(e: &El) -> bool {
+    let rows = match e.display.as_str() {
+        "flex" | "inline-flex" => e.flex_dir.starts_with("row"),
+        "grid" | "inline-grid" => true,
+        _ => false,
+    };
+    rows && !e.align_items.contains("baseline")
+}
+
+/// Splits items into visual rows: an item joins the current row when it
+/// overlaps the row's first item vertically by more than half its height.
+fn visual_rows(snap: &Snapshot, items: &[usize]) -> Vec<Vec<usize>> {
+    let mut sorted = items.to_vec();
+    sorted.sort_by(|&a, &b| snap.els[a].y.total_cmp(&snap.els[b].y));
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let same_row = |a: &El, b: &El| {
+        let overlap = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+        overlap > 0.5 * a.h.min(b.h)
+    };
+    for i in sorted {
+        match rows.last_mut() {
+            Some(row) if same_row(&snap.els[row[0]], &snap.els[i]) => row.push(i),
+            _ => rows.push(vec![i]),
+        }
+    }
+    for row in &mut rows {
+        row.sort_unstable(); // back to document order
+    }
+    rows
+}
+
+/// Flex-row/grid items in the same row whose top is 2–6px off a sibling while
+/// none of their edges (top, center, bottom) lines up with any sibling.
+/// Items aligned by center or bottom (different heights) are intentional.
+fn alignment_drift(snap: &Snapshot) -> Vec<Finding> {
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); snap.els.len()];
+    for (i, e) in snap.els.iter().enumerate() {
+        // Absolutely positioned children are not flex/grid items.
+        if let (Some(p), true) = (
+            e.parent,
+            e.has_area() && !matches!(e.pos.as_str(), "absolute" | "fixed"),
+        ) {
+            children[p].push(i);
+        }
+    }
+    let edges = |e: &El| [e.y, e.y + e.h / 2.0, e.y + e.h];
+    let aligned = |a: usize, b: usize| {
+        let (ea, eb) = (edges(&snap.els[a]), edges(&snap.els[b]));
+        ea.iter().zip(eb).any(|(x, y)| (x - y).abs() <= ALIGNED)
+    };
+    let mut out = Vec::new();
+    for (p, kids) in children.iter().enumerate() {
+        if kids.len() < 2 || !is_row_container(&snap.els[p]) {
+            continue;
+        }
+        for row in visual_rows(snap, kids) {
+            // Anchors: items aligned with at least one sibling (else the first).
+            let mut anchors: Vec<usize> = row
+                .iter()
+                .copied()
+                .filter(|&i| row.iter().any(|&j| j != i && aligned(i, j)))
+                .collect();
+            if anchors.is_empty() {
+                anchors.push(row[0]);
+            }
+            for &i in row.iter().filter(|i| !anchors.contains(i)) {
+                let nearest = anchors
+                    .iter()
+                    .map(|&j| (j, snap.els[i].y - snap.els[j].y))
+                    .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+                let Some((j, d)) = nearest else { continue };
+                if (DRIFT_MIN..=DRIFT_MAX).contains(&d.abs()) {
+                    let sign = if d > 0.0 { "+" } else { "-" };
+                    out.push((
+                        "alignment-drift",
+                        Severity::Warning,
+                        i,
+                        format!(
+                            "top={} vs {} top={} ({}{}px)",
+                            r(snap.els[i].y),
+                            snap.els[j].sel,
+                            r(snap.els[j].y),
+                            sign,
+                            r(d.abs())
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------- image-distortion
+
+/// `<img>` stretched away from its natural aspect ratio. Only `object-fit:
+/// fill` (the default) distorts; cover/contain/none/scale-down keep the ratio.
+fn image_distortion(snap: &Snapshot) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (i, e) in snap.els.iter().enumerate() {
+        let Some(img) = &e.img else { continue };
+        if img.fit != "fill" || img.w <= 0.0 || img.h <= 0.0 || img.nat_w <= 0.0 || img.nat_h <= 0.0
+        {
+            continue;
+        }
+        let dev = (img.w / img.h) / (img.nat_w / img.nat_h) - 1.0;
+        if dev.abs() > DISTORTION_MAX {
+            out.push((
+                "image-distortion",
+                Severity::Error,
+                i,
+                format!(
+                    "rendered={}x{} natural={}x{} (aspect {:+.0}%)",
+                    r(img.w),
+                    r(img.h),
+                    r(img.nat_w),
+                    r(img.nat_h),
+                    dev * 100.0
+                ),
+            ));
+        }
+    }
+    out
+}
+
 /// Rounds to at most one decimal and drops trailing `.0`.
 fn r(v: f64) -> String {
     let v = (v * 10.0).round() / 10.0;
@@ -368,6 +507,7 @@ fn r(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Img;
 
     fn el(sel: &str, parent: Option<usize>, x: f64, y: f64, w: f64, h: f64) -> El {
         El {
@@ -621,5 +761,147 @@ mod tests {
         );
         assert_eq!(parse_color("rgb(1 2 3 / 50%)"), Some([1.0, 2.0, 3.0, 0.5]));
         assert_eq!(parse_color("oklch(0.5 0.1 200)"), None);
+    }
+
+    /// Flex/grid container `div.row` (index 2) with the given children (x, y, w, h).
+    fn row_page(display: &str, kids: &[(f64, f64, f64, f64)]) -> Snapshot {
+        let mut row = el("div.row", Some(1), 0.0, 0.0, 1000.0, 200.0);
+        row.display = display.into();
+        row.flex_dir = "row".into();
+        row.align_items = "normal".into();
+        let mut els = vec![row];
+        for (k, &(x, y, w, h)) in kids.iter().enumerate() {
+            els.push(el(&format!("div.item{k}"), Some(2), x, y, w, h));
+        }
+        page(1440.0, els)
+    }
+
+    fn drift(s: &Snapshot) -> Vec<(String, String)> {
+        evaluate(s, "1440x900")
+            .into_iter()
+            .filter(|i| i.rule == "alignment-drift")
+            .map(|i| (i.selector, i.detail))
+            .collect()
+    }
+
+    #[test]
+    fn drift_flags_item_a_few_px_off_its_row() {
+        let s = row_page(
+            "flex",
+            &[
+                (0.0, 100.0, 80.0, 40.0),
+                (100.0, 100.0, 80.0, 40.0),
+                (200.0, 103.0, 80.0, 40.0),
+            ],
+        );
+        assert_eq!(
+            drift(&s),
+            vec![(
+                "div.item2".into(),
+                "top=103 vs div.item0 top=100 (+3px)".into()
+            )]
+        );
+        // Two items, neither aligned: the later one is reported, once.
+        let s = row_page(
+            "grid",
+            &[(0.0, 100.0, 80.0, 40.0), (100.0, 96.0, 80.0, 40.0)],
+        );
+        assert_eq!(
+            drift(&s),
+            vec![(
+                "div.item1".into(),
+                "top=96 vs div.item0 top=100 (-4px)".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn drift_ignores_intentional_or_large_offsets() {
+        // Center-aligned items of different heights: tops differ by 4, centers match.
+        let centered = row_page(
+            "flex",
+            &[(0.0, 100.0, 40.0, 40.0), (50.0, 104.0, 40.0, 32.0)],
+        );
+        // Bottom-aligned.
+        let bottom = row_page(
+            "flex",
+            &[(0.0, 100.0, 40.0, 40.0), (50.0, 105.0, 40.0, 35.0)],
+        );
+        // Within tolerance, and beyond the drift range.
+        let tiny = row_page(
+            "flex",
+            &[(0.0, 100.0, 40.0, 40.0), (50.0, 101.0, 40.0, 40.0)],
+        );
+        let large = row_page(
+            "flex",
+            &[(0.0, 100.0, 40.0, 40.0), (50.0, 110.0, 40.0, 40.0)],
+        );
+        // Different rows of a wrapping container.
+        let wrapped = row_page(
+            "flex",
+            &[(0.0, 100.0, 40.0, 40.0), (0.0, 144.0, 40.0, 40.0)],
+        );
+        for s in [centered, bottom, tiny, large, wrapped] {
+            assert!(drift(&s).is_empty());
+        }
+        let offset = [(0.0, 100.0, 40.0, 40.0), (50.0, 103.0, 40.0, 40.0)];
+        // Not a row container: block, flex column, baseline alignment.
+        let block = row_page("block", &offset);
+        let mut column = row_page("flex", &offset);
+        column.els[2].flex_dir = "column".into();
+        let mut baseline = row_page("flex", &offset);
+        baseline.els[2].align_items = "baseline".into();
+        // Absolutely positioned child is out of flow.
+        let mut abs = row_page("flex", &offset);
+        abs.els[4].pos = "absolute".into();
+        for s in [block, column, baseline, abs] {
+            assert!(drift(&s).is_empty());
+        }
+    }
+
+    fn img(sel: &str, w: f64, h: f64, nat_w: f64, nat_h: f64, fit: &str) -> El {
+        let mut e = el(sel, Some(1), 0.0, 0.0, w, h);
+        e.img = Some(Img {
+            nat_w,
+            nat_h,
+            w,
+            h,
+            fit: fit.into(),
+        });
+        e
+    }
+
+    #[test]
+    fn image_distortion_compares_aspect_ratios() {
+        let s = page(
+            1440.0,
+            vec![
+                img("img.stretched", 200.0, 50.0, 100.0, 100.0, "fill"),
+                img("img.squashed", 100.0, 150.0, 100.0, 100.0, "fill"),
+                img("img.scaled", 50.0, 50.0, 100.0, 100.0, "fill"),
+                img("img.slight", 115.0, 100.0, 100.0, 100.0, "fill"),
+                img("img.cover", 200.0, 50.0, 100.0, 100.0, "cover"),
+                img("img.contain", 200.0, 50.0, 100.0, 100.0, "contain"),
+                img("img.broken", 200.0, 50.0, 0.0, 0.0, "fill"),
+            ],
+        );
+        let got: Vec<_> = evaluate(&s, "1440x900")
+            .into_iter()
+            .filter(|i| i.rule == "image-distortion")
+            .map(|i| (i.selector, i.detail))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "img.stretched".to_string(),
+                    "rendered=200x50 natural=100x100 (aspect +300%)".to_string()
+                ),
+                (
+                    "img.squashed".to_string(),
+                    "rendered=100x150 natural=100x100 (aspect -33%)".to_string()
+                ),
+            ]
+        );
     }
 }

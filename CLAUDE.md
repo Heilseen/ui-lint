@@ -15,7 +15,8 @@ Módulos (uno por responsabilidad, no crear más sin motivo):
 
 | Archivo           | Responsabilidad |
 |-------------------|-----------------|
-| `src/main.rs`     | CLI (`clap`), orquestación, impresión del informe, códigos de salida. |
+| `src/main.rs`     | CLI (`clap`), orquestación (`audit()`), impresión del informe, códigos de salida. |
+| `src/mcp.rs`      | Subcomando `ui-lint mcp`: servidor MCP por stdio (JSON-RPC 2.0 a mano, sin SDK), herramienta `audit_url`. stdout solo lleva protocolo. |
 | `src/browser.rs`  | Arranque de Chrome/CDP, resize de viewport, navegación, ejecución del JS de inspección. |
 | `src/inspect.js`  | Script inyectado (`include_str!`). **Solo extrae datos**, no decide nada. |
 | `src/rules.rs`    | Todas las reglas. Funciones puras: `Snapshot -> Vec<Issue>`. |
@@ -47,6 +48,8 @@ Módulos (uno por responsabilidad, no crear más sin motivo):
 | `text-truncation`     | warning   | `overflow: hidden` y `scroll{W,H} > client{W,H} + 1`. |
 | `touch-target-small`  | warning   | Solo `vw <= 480`; `a, button, input, select, [role=button]` < 44×44. |
 | `low-contrast`        | error     | WCAG: 4.5:1 normal, 3:1 si `>= 24px` o bold `>= 19px`. Fondo efectivo subiendo por los padres; se omite si hay `background-image` o color no `rgb()/rgba()`. |
+| `alignment-drift`     | warning   | Hijos de un contenedor flex-row/grid en la misma fila visual cuyo top difiere 2–6px de un hermano y ningún borde (top/centro/bottom) se alinea con otro. Se omite `align-items: baseline` y los hijos `absolute`/`fixed`. |
+| `image-distortion`    | error     | `<img>` cargada con `object-fit: fill` cuya proporción del content-box difiere > 15% de `naturalWidth/naturalHeight`. |
 
 ## Mantenibilidad
 

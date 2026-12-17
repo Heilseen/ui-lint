@@ -40,6 +40,14 @@
     return parts.join(" > ");
   };
 
+  const px = (v) => parseFloat(v) || 0;
+  const imgInfo = (el, r, cs) => {
+    if (el.tagName !== "IMG" || !el.complete || !el.naturalWidth || !el.naturalHeight) return null;
+    const padX = px(cs.paddingLeft) + px(cs.paddingRight) + px(cs.borderLeftWidth) + px(cs.borderRightWidth);
+    const padY = px(cs.paddingTop) + px(cs.paddingBottom) + px(cs.borderTopWidth) + px(cs.borderBottomWidth);
+    return { nat_w: el.naturalWidth, nat_h: el.naturalHeight, w: r.width - padX, h: r.height - padY, fit: cs.objectFit };
+  };
+
   const index = new Map();
   const els = [];
   for (const el of document.documentElement.querySelectorAll("*")) {
@@ -69,6 +77,8 @@
       color: cs.color, bg: cs.backgroundColor, bg_img: cs.backgroundImage !== "none",
       font_size: parseFloat(cs.fontSize) || 0,
       font_weight: parseInt(cs.fontWeight, 10) || 400,
+      display: cs.display, flex_dir: cs.flexDirection, align_items: cs.alignItems, pos: cs.position,
+      img: imgInfo(el, r, cs),
     });
   }
 

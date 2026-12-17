@@ -80,6 +80,26 @@ pub struct El {
     pub bg_img: bool,
     pub font_size: f64,
     pub font_weight: u32,
+    /// Computed `display`, `flex-direction`, `align-items`, `position`.
+    pub display: String,
+    pub flex_dir: String,
+    pub align_items: String,
+    pub pos: String,
+    /// Only for loaded `<img>` elements.
+    pub img: Option<Img>,
+}
+
+/// Intrinsic vs rendered size of an `<img>`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Img {
+    pub nat_w: f64,
+    pub nat_h: f64,
+    /// Content-box size (rect minus padding and border).
+    pub w: f64,
+    pub h: f64,
+    /// Computed `object-fit`.
+    pub fit: String,
 }
 
 impl El {
@@ -165,6 +185,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// `{"error": ..., "hint": ...}` as emitted on stderr / in MCP tool errors.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "error": self.to_string(), "hint": self.hint() })
+    }
+
     pub fn hint(&self) -> &'static str {
         match self {
             Error::BrowserNotFound(_) => {
